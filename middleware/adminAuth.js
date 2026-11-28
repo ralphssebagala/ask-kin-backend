@@ -1,14 +1,25 @@
+
 const jwt = require('jsonwebtoken');
 const db = require('../config/db');
 const oracledb = require('oracledb');
 
 const ADMIN_EMAILS = (process.env.ADMIN_EMAILS||'').toLowerCase().split(',').map(s=>s.trim()).filter(Boolean);
 
+// SECURITY FIX: No fallback secret. JWT_SECRET is required.
+// Old code: jwt.verify(token, process.env.JWT_SECRET || 'secret')
+// Anyone who knew the fallback 'secret' could forge any token.
+// If JWT_SECRET is missing, fail closed (401) instead of accepting forged tokens.
+function getSecret() {
+  const s = process.env.JWT_SECRET;
+  if (!s) throw new Error('Missing JWT_SECRET in .env');
+  return s;
+}
+
 async function adminAuth(req,res,next){
   try{
     const token = (req.headers.authorization||'').replace('Bearer ','');
     if(!token) return res.status(401).json({error:'No token'});
-    const decoded = jwt.verify(token, process.env.JWT_SECRET||'secret');
+    const decoded = jwt.verify(token, getSecret());
 
     // Super admin check - email in ADMIN_EMAILS or first user
     const email = (decoded.email||'').toLowerCase();
@@ -25,7 +36,7 @@ async function delegateAuth(req,res,next){
   try{
     const token = (req.headers.authorization||'').replace('Bearer ','');
     if(!token) return res.status(401).json({error:'No token'});
-    const decoded = jwt.verify(token, process.env.JWT_SECRET||'secret');
+    const decoded = jwt.verify(token, getSecret());
     // Check if delegate expired
     if(decoded.delegateId){
       const conn = await db.getConnection();
@@ -41,3 +52,4 @@ async function delegateAuth(req,res,next){
 }
 
 module.exports = { adminAuth, delegateAuth };
+
