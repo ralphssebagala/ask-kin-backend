@@ -1,135 +1,274 @@
 const express = require('express');
-const oracledb = require('oracledb');
 const router = express.Router();
 const db = require('../config/db');
-const { ownerOnly, delegateOrOwner, anyRole } = require('../middleware/rbac');
+const oracledb = require('oracledb');
+const { anyRole } = require('../middleware/rbac');
+oracledb.fetchAsString = [ oracledb.CLOB ];
 
-async function logAction({ delegateId, email, action, target_type, target_id, details, ip }) {
-  let conn;
-  try {
-    conn = await db.getConnection();
-    await conn.execute(
-      `INSERT INTO ASKKIN.AUDIT_LOGS (id, delegate_id, delegate_email, action, target_type, target_id, details, ip_address)
-       VALUES (SYS_GUID(), :did, :email, :action, :tt, :tid, :det, :ip)`,
-      { did: delegateId, email, action, tt: target_type, tid: target_id, det: (details||'').substring(0,900), ip }
-    );
-    await conn.commit();
-  } catch (e) { console.error('audit log fail', e.message); }
-  finally { if (conn) try { await conn.close(); } catch (_) {} }
+// FIX KYC: same rule as admin - KYC = pending AND (all 3 docs OR pending/queried campaign)
+// Account-only users go to /interested, NOT KYC.
+// FIX CLOB: Docs are CLOBs - NEVER TRIM / compare them in SQL (ORA-00932). Filter in JS.
+
+async function close(conn){ if(conn) try{ await conn.close(); }catch(_){} }
+function toPlain(rows){
+  if(!rows) return [];
+  return rows.map(r=>{
+    const o={};
+    for(const k in r){
+      let v=r[k];
+      if(v==null){ o[k]=v; continue; }
+      if(typeof v==='object'){
+        const tn=v.constructor?v.constructor.name:'';
+        if(tn==='Lob'){ try{ o[k]=v.toString(); }catch(_){ o[k]=null; } continue; }
+        if(v instanceof Date){ o[k]=v.toISOString(); continue; }
+      }
+      o[k]=v;
+    }
+    return o;
+  });
+}
+function hasDoc(v){ return v != null && String(v).trim() !== ''; }
+function isKycReadyJS(u, pendingCreatorIds){
+  const hasAll = hasDoc(u.ID_DOC_PATH) && hasDoc(u.SELFIE_PATH) && hasDoc(u.LC_LETTER_PATH);
+  const hasPendingCamp = pendingCreatorIds && pendingCreatorIds.has(String(u.ID));
+  return hasAll || hasPendingCamp;
+}
+async function getPendingCreatorIds(conn){
+  try{
+    const r = await conn.execute(`SELECT CREATOR_ID FROM ASKKIN.CAMPAIGNS WHERE LOWER(TRIM(STATUS)) IN ('pending','queried') AND NVL(STATUS,'') <> 'deleted'`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+    return new Set(toPlain(r.rows).map(x => String(x.CREATOR_ID)));
+  }catch(_){ return new Set(); }
+}
+async function getLiveCreatorIds(conn){
+  try{
+    const r = await conn.execute(`SELECT CREATOR_ID FROM ASKKIN.CAMPAIGNS WHERE LOWER(TRIM(STATUS)) IN ('live','approved') AND NVL(STATUS,'') <> 'deleted'`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+    return new Set(toPlain(r.rows).map(x => String(x.CREATOR_ID)));
+  }catch(_){ return new Set(); }
+}
+async function getPendingUsers(conn){
+  const r = await conn.execute(`SELECT ID, FULL_NAME, EMAIL, PHONE, ID_TYPE, ID_NUMBER, MOBILE_MONEY_NAME, MOBILE_MONEY_NUMBER, PROVIDER, KYC_STATUS, ID_DOC_PATH, SELFIE_PATH, LC_LETTER_PATH, LC_LETTER_NAME, CREATED_AT FROM ASKKIN.USERS WHERE KYC_STATUS='pending' ORDER BY CREATED_AT DESC`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+  return toPlain(r.rows);
+}
+function interestedStage(u, camps){
+  if(camps && camps.length > 0) return 'Campaign started';
+  if(hasDoc(u.ID_DOC_PATH) || hasDoc(u.SELFIE_PATH) || hasDoc(u.LC_LETTER_PATH)) return 'KYC started';
+  return 'Account only';
+}
+function daysIdle(u){
+  if(!u.CREATED_AT) return 0;
+  return Math.max(0, Math.floor((new Date() - new Date(u.CREATED_AT)) / 86400000));
 }
 
-// === DELEGATE CARDS - NO STATUS COLUMN, ASKKIN SCHEMA ===
-router.get('/cards', anyRole, async (req, res) => {
+// HEALTH REMOVED - handled by public routes/health.js - fixes 401
+
+// GET /api/delegate/delegates - list active delegates
+router.get('/delegates', anyRole, async (req,res)=>{
   let conn;
-  try {
-    conn = await db.getConnection();
+  try{
+    conn=await db.getConnection();
+    const r=await conn.execute(
+      `SELECT ID, FULL_NAME, EMAIL, STATUS, IS_ACTIVE FROM ASKKIN.DELEGATES WHERE IS_ACTIVE=1 FETCH FIRST 100 ROWS ONLY`,
+      {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}
+    );
+    res.json({ delegates: toPlain(r.rows) });
+  }catch(e){
+    console.error('delegate delegates', e.message);
+    res.json({ delegates:[] });
+  }finally{ if(conn) await close(conn); }
+});
 
-    let todayCnt = 0, todayTotal = 0, weekCnt = 0, kycPending = 0, campCnt = 0;
-
-    // DONATIONS TODAY
-    try {
-      const t = await conn.execute(`SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as TOTAL FROM ASKKIN.DONATIONS WHERE TRUNC(CREATED_AT)=TRUNC(SYSDATE)`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-      todayCnt = t.rows[0].CNT || 0; todayTotal = t.rows[0].TOTAL || 0;
-    } catch (_) {
-      try {
-        const t2 = await conn.execute(`SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as TOTAL FROM ASKKIN.DONATIONS`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-        todayCnt = t2.rows[0].CNT || 0; todayTotal = t2.rows[0].TOTAL || 0;
-      } catch(__){ todayCnt = 0; todayTotal = 0; }
-    }
-
-    // This week
-    try {
-      const w = await conn.execute(`SELECT COUNT(*) as CNT FROM ASKKIN.DONATIONS WHERE CREATED_AT >= TRUNC(SYSDATE)-7`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-      weekCnt = w.rows[0].CNT || 0;
-    } catch(_){ weekCnt = todayCnt; }
-
-    // KYC pending
-    try {
-      const k = await conn.execute(`SELECT COUNT(*) as CNT FROM ASKKIN.KYC_REQUESTS WHERE STATUS='PENDING'`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-      kycPending = k.rows[0].CNT || 0;
-    } catch (_) {
-      try {
-        const k2 = await conn.execute(`SELECT COUNT(*) as CNT FROM ASKKIN.USERS WHERE KYC_STATUS='PENDING'`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-        kycPending = k2.rows[0].CNT || 0;
-      } catch(__){ kycPending = 0; }
-    }
-
-    // CAMPAIGNS - NO STATUS FILTER, just count all
-    try {
-      const c = await conn.execute(`SELECT COUNT(*) as CNT FROM ASKKIN.CAMPAIGNS`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-      campCnt = c.rows[0].CNT || 0;
-    } catch(e){ 
-      console.log('CAMPAIGNS count still failed', e.message.substring(0,120));
-      campCnt = 0;
-    }
-
+// GET /api/delegate/cards - dashboard counts
+router.get('/cards', anyRole, async (req,res)=>{
+  let conn;
+  try{
+    conn=await db.getConnection();
+    const pendUsers = await getPendingUsers(conn);
+    const pendIds = await getPendingCreatorIds(conn);
+    const liveIds = await getLiveCreatorIds(conn);
+    const kycCount = pendUsers.filter(u => isKycReadyJS(u, pendIds)).length;
+    const interestedCount = pendUsers.filter(u => !isKycReadyJS(u, pendIds) && !liveIds.has(String(u.ID))).length;
+    const camp=await conn.execute(`SELECT COUNT(*) CNT FROM ASKKIN.CAMPAIGNS WHERE LOWER(TRIM(STATUS))='live' AND NVL(STATUS,'') != 'deleted'`, {}, { outFormat: oracledb.OUT_FORMAT_OBJECT });
+    // (c) FIX: count SUCCESS only. Old code counted EVERY row incl. PENDING dry-runs / failed attempts.
+    // Proof 21-Nov: PENDING 3 (25,000) + SUCCESS 2 (15,000) = 5 counted, should have been 2.
+    // 22-Nov: SUCCESS 2. So old Week = 5 + 2 = 7, correct SUCCESS-only Week = 2 + 2 = 4.
+    // Today was right today (2) only by coincidence — no PENDINGs today.
+    // Also: Week window is now last 7 CALENDAR days (TRUNC), not SYSDATE-7 (168h ago), so it lines up with Today.
+    const donToday=await conn.execute(`SELECT COUNT(*) CNT, NVL(SUM(AMOUNT),0) SUM_AMT FROM ASKKIN.DONATIONS WHERE TRUNC(CREATED_AT)=TRUNC(SYSDATE) AND STATUS IN ('SUCCESS','COMPLETED')`, {}, { outFormat: oracledb.OUT_FORMAT_OBJECT });
+    const donWeek=await conn.execute(`SELECT COUNT(*) CNT FROM ASKKIN.DONATIONS WHERE TRUNC(CREATED_AT) >= TRUNC(SYSDATE)-6 AND STATUS IN ('SUCCESS','COMPLETED')`, {}, { outFormat: oracledb.OUT_FORMAT_OBJECT });
     res.json({
-      status: 'success',
-      cards: [
-        { id: 'donations_today', title: 'Donations Today', value: `${todayCnt}`, sub: `UGX ${todayTotal}`, icon: '💰', color: 'green' },
-        { id: 'donations_week', title: 'This Week', value: `${weekCnt} donations`, sub: 'Last 7 days', icon: '📈', color: 'blue' },
-        { id: 'kyc_pending', title: 'KYC Pending', value: `${kycPending}`, sub: 'Needs review', icon: '🪪', color: kycPending > 0 ? 'yellow' : 'green' },
-        { id: 'campaigns', title: 'Active Campaigns', value: `${campCnt}`, sub: 'Live now', icon: '🎯', color: 'purple' },
-      ]
+      donationsToday: Number(donToday.rows[0].CNT||0),
+      donationsTodayValue: `UGX ${Number(donToday.rows[0].SUM_AMT||0).toLocaleString()}`,
+      donationsWeek: Number(donWeek.rows[0].CNT||0),
+      kycPending: Number(kycCount||0),
+      interestedPending: Number(interestedCount||0),
+      campaignsCount: Number(camp.rows[0].CNT||0)
     });
-  } catch (e) {
-    console.error('CARDS FINAL ERROR', e);
-    res.json({
-      status: 'success',
-      cards: [
-        { id: 'donations_today', title: 'Donations Today', value: '0', sub: 'Today', icon: '💰', color: 'green' },
-        { id: 'donations_week', title: 'This Week', value: '0 donations', sub: 'Last 7 days', icon: '📈', color: 'blue' },
-        { id: 'kyc_pending', title: 'KYC Pending', value: '0', sub: 'Needs review', icon: '🪪', color: 'green' },
-        { id: 'campaigns', title: 'Active Campaigns', value: '0', sub: 'Live now', icon: '🎯', color: 'purple' },
-      ]
-    });
-  } finally { if (conn) try { await conn.close(); } catch (_) {} }
+  }catch(e){
+    console.error('delegate cards', e.message);
+    res.status(500).json({ error:e.message });
+  }finally{ if(conn) await close(conn); }
 });
 
-router.get('/kyc/pending', delegateOrOwner, async (req, res) => {
+// GET /api/delegate/kyc/pending - KYC only
+router.get('/kyc/pending', anyRole, async (req,res)=>{
   let conn;
-  try {
-    conn = await db.getConnection();
-    let rows = [];
-    try {
-      const r = await conn.execute(`SELECT k.ID, k.USER_ID, u.EMAIL, k.ID_TYPE, k.CREATED_AT FROM ASKKIN.KYC_REQUESTS k JOIN ASKKIN.USERS u ON u.ID=k.USER_ID WHERE k.STATUS='PENDING' ORDER BY k.CREATED_AT ASC FETCH FIRST 20 ROWS ONLY`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-      rows = r.rows;
-    } catch (_) {
-      try {
-        const r2 = await conn.execute(`SELECT ID, EMAIL, KYC_STATUS, CREATED_AT FROM ASKKIN.USERS WHERE KYC_STATUS='PENDING' ORDER BY CREATED_AT ASC FETCH FIRST 20 ROWS ONLY`, [], { outFormat: oracledb.OUT_FORMAT_OBJECT });
-        rows = r2.rows.map(u => ({ ID: u.ID, USER_ID: u.ID, EMAIL: u.EMAIL, ID_TYPE: 'NATIONAL_ID', CREATED_AT: u.CREATED_AT }));
-      } catch(__){ rows = []; }
+  try{
+    conn=await db.getConnection();
+    const all = await getPendingUsers(conn);
+    const pendIds = await getPendingCreatorIds(conn);
+    const filtered = all.filter(u => isKycReadyJS(u, pendIds));
+    res.json({ pending: filtered, kyc: filtered });
+  }catch(e){
+    console.error('delegate kyc/pending', e.message);
+    res.status(500).json({ error:e.message });
+  }finally{ if(conn) await close(conn); }
+});
+
+// GET /api/delegate/interested - Interested / follow-ups
+router.get('/interested', anyRole, async (req,res)=>{
+  let conn;
+  try{
+    conn=await db.getConnection();
+    const all = await getPendingUsers(conn);
+    const pendIds = await getPendingCreatorIds(conn);
+    const liveIds = await getLiveCreatorIds(conn);
+    let users = all.filter(u => !isKycReadyJS(u, pendIds) && !liveIds.has(String(u.ID)));
+    for(let u of users){
+      let camps=[];
+      try{
+        const cr=await conn.execute(`SELECT ID, TITLE, STATUS, CREATED_AT FROM ASKKIN.CAMPAIGNS WHERE CREATOR_ID=:id AND NVL(STATUS,'') != 'deleted' ORDER BY CREATED_AT DESC`, {id:u.ID}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+        camps=toPlain(cr.rows);
+      }catch(_){ camps=[]; }
+      u.CAMPAIGNS=camps;
+      u.STAGE=interestedStage(u, camps);
+      u.DAYS_IDLE=daysIdle(u);
+      u.DOCS_UPLOADED=[u.ID_DOC_PATH, u.SELFIE_PATH, u.LC_LETTER_PATH].filter(hasDoc).length;
     }
-    res.json({ status: 'success', pending: rows });
-  } catch (e) { res.json({ status: 'success', pending: [] }); }
-  finally { if (conn) try { await conn.close(); } catch (_) {} }
+    res.json({ interested: users, pending: users });
+  }catch(e){
+    console.error('delegate interested', e.message);
+    res.status(500).json({ error:e.message });
+  }finally{ if(conn) await close(conn); }
 });
 
-router.post('/kyc/:id/approve', delegateOrOwner, async (req, res) => {
+// GET /api/delegate/kyc/with-campaigns - KYC + campaign photo + payout + duration + story
+router.get('/kyc/with-campaigns', anyRole, async (req,res)=>{
   let conn;
-  try {
-    conn = await db.getConnection();
-    try { await conn.execute(`UPDATE ASKKIN.KYC_REQUESTS SET STATUS='VERIFIED', REVIEWED_BY=:by, REVIEWED_AT=SYSDATE WHERE ID=:id`, { by: req.delegateId || req.user.email, id: req.params.id }); } catch (_) {}
-    try { await conn.execute(`UPDATE ASKKIN.USERS SET KYC_STATUS='VERIFIED' WHERE ID=:id OR ID=(SELECT USER_ID FROM ASKKIN.KYC_REQUESTS WHERE ID=:id)`, { id: req.params.id }); } catch(_){}
-    await conn.commit();
-    await logAction({ delegateId: req.delegateId, email: req.user.email, action: 'KYC_APPROVE', target_type: 'kyc', target_id: req.params.id, details: 'Approved via delegate dashboard', ip: req.ip });
-    res.json({ status: 'success', message: 'KYC approved ✅' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-  finally { if (conn) try { await conn.close(); } catch (_) {} }
+  try{
+    conn=await db.getConnection();
+    let all = await getPendingUsers(conn);
+    const pendIds = await getPendingCreatorIds(conn);
+    let users = all.filter(u => isKycReadyJS(u, pendIds));
+    for(let u of users){
+      try{
+        const cr=await conn.execute(
+          `SELECT ID, TITLE, CATEGORY, DESCRIPTION, GOAL, STATUS, IMAGE, PAYOUT_METHOD, PAYOUT_PROVIDER, PAYOUT_MOMO_NUMBER, PAYOUT_NAME, BANK_NAME, BANK_ACCOUNT_NUMBER, BANK_ACCOUNT_NAME, IS_FEATURED, FEATURED, CREATED_AT, CREATOR_ID, DURATION_DAYS, IS_ONGOING, TOWN_CITY FROM ASKKIN.CAMPAIGNS WHERE CREATOR_ID=:id AND NVL(STATUS,'') != 'deleted' ORDER BY CREATED_AT DESC`,
+          {id:u.ID},
+          {outFormat: oracledb.OUT_FORMAT_OBJECT, fetchInfo: { IMAGE: { type: oracledb.STRING }, DESCRIPTION: { type: oracledb.STRING } } }
+        );
+        let camps=toPlain(cr.rows);
+        camps=camps.map(c=>Object.assign({},c,{
+          PAYOUT_MOMO_NUMBER_FALLBACK:c.PAYOUT_MOMO_NUMBER||u.MOBILE_MONEY_NUMBER||u.PHONE||'N/A',
+          PAYOUT_NAME_FALLBACK:c.PAYOUT_NAME||c.BANK_ACCOUNT_NAME||u.MOBILE_MONEY_NAME||u.FULL_NAME||'N/A',
+          OWNER_NAME:u.FULL_NAME,
+          DURATION_DAYS_RESOLVED:c.DURATION_DAYS||60,
+          STORY_RESOLVED:c.DESCRIPTION||'No story',
+          TOWN_CITY_RESOLVED:c.TOWN_CITY||''
+        }));
+        u.CAMPAIGNS=camps;
+      }catch(e){
+        u.CAMPAIGNS=[];
+      }
+    }
+    res.json({ kyc: users, pending: users });
+  }catch(e){
+    console.error('delegate kyc/with-campaigns', e.message);
+    res.status(500).json({ error:e.message });
+  }finally{ if(conn) await close(conn); }
 });
 
-router.post('/kyc/:id/reject', delegateOrOwner, async (req, res) => {
+// GET /api/delegate/campaigns/:status - EXACT MATCH - fixes SUSPENDED (16) -> (0)
+router.get('/campaigns/:status', anyRole, async (req,res)=>{
   let conn;
-  try {
-    conn = await db.getConnection();
-    try { await conn.execute(`UPDATE ASKKIN.KYC_REQUESTS SET STATUS='REJECTED', REVIEWED_BY=:by, REVIEWED_AT=SYSDATE WHERE ID=:id`, { by: req.delegateId || req.user.email, id: req.params.id }); } catch (_) {}
-    try { await conn.execute(`UPDATE ASKKIN.USERS SET KYC_STATUS='FAILED' WHERE ID=:id OR ID=(SELECT USER_ID FROM ASKKIN.KYC_REQUESTS WHERE ID=:id)`, { id: req.params.id }); } catch(_){}
-    await conn.commit();
-    await logAction({ delegateId: req.delegateId, email: req.user.email, action: 'KYC_REJECT', target_type: 'kyc', target_id: req.params.id, details: req.body.reason || '', ip: req.ip });
-    res.json({ status: 'success', message: 'KYC rejected' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-  finally { if (conn) try { await conn.close(); } catch (_) {} }
+  try{
+    conn=await db.getConnection();
+    const raw=(req.params.status||'').toLowerCase().trim();
+    let where='';
+    if(raw==='pending') where="LOWER(TRIM(STATUS))='pending'";
+    else if(raw==='live') where="(LOWER(TRIM(STATUS))='live' OR LOWER(TRIM(STATUS))='approved')";
+    else if(raw==='paused') where="LOWER(TRIM(STATUS))='paused'";
+    else if(raw==='suspended') where="LOWER(TRIM(STATUS))='suspended'";
+    else if(raw==='expired') where="LOWER(TRIM(STATUS))='expired'";
+    else if(raw==='queried') where="LOWER(TRIM(STATUS))='queried'";
+    else where="LOWER(TRIM(STATUS))=:s";
+    where+=` AND NVL(STATUS,'') != 'deleted'`;
+    const params=(['pending','live','paused','suspended','expired','queried'].includes(raw))?{}:{s:raw};
+    const r=await conn.execute(
+      `SELECT ID, TITLE, CATEGORY, DESCRIPTION, GOAL, STATUS, IMAGE, PAYOUT_METHOD, PAYOUT_PROVIDER, PAYOUT_MOMO_NUMBER, PAYOUT_NAME, BANK_NAME, BANK_ACCOUNT_NUMBER, BANK_ACCOUNT_NAME, IS_FEATURED, FEATURED, CREATED_AT, CREATOR_ID, DURATION_DAYS, IS_ONGOING, TOWN_CITY FROM ASKKIN.CAMPAIGNS WHERE ${where} ORDER BY CREATED_AT DESC FETCH FIRST 100 ROWS ONLY`,
+      params,
+      { outFormat: oracledb.OUT_FORMAT_OBJECT, fetchInfo: { IMAGE: { type: oracledb.STRING }, DESCRIPTION: { type: oracledb.STRING } } }
+    );
+    let campaigns=toPlain(r.rows).map(c=>Object.assign({},c,{
+      DURATION_DAYS_RESOLVED:c.DURATION_DAYS||60,
+      STORY_RESOLVED:c.DESCRIPTION||'No story',
+      TOWN_CITY_RESOLVED:c.TOWN_CITY||'',
+      PAYOUT_MOMO_NUMBER_FALLBACK:c.PAYOUT_MOMO_NUMBER||'N/A'
+    }));
+    res.json({ campaigns });
+  }catch(e){
+    console.error('delegate campaigns', e.message);
+    res.status(500).json({ error:e.message, campaigns:[] });
+  }finally{ if(conn) await close(conn); }
 });
 
-module.exports = router;
+// POST /api/delegate/kyc/:id/:action - approve / reject / query
+router.post('/kyc/:id/:action', anyRole, async (req,res)=>{
+  let conn;
+  try{
+    const id=req.params.id;
+    const action=req.params.action;
+    conn=await db.getConnection();
+    let ns='pending';
+    if(action==='approve') ns='approved';
+    else if(action==='reject') ns='rejected';
+    else if(action==='query') ns='queried';
+    await conn.execute(`UPDATE ASKKIN.USERS SET KYC_STATUS=:s WHERE ID=:id`, {s:ns, id}, {autoCommit:true});
+    if(ns==='approved'){
+      try{
+        await conn.execute(`UPDATE ASKKIN.CAMPAIGNS SET STATUS='live' WHERE CREATOR_ID=:id AND LOWER(TRIM(STATUS))='pending'`, {id}, {autoCommit:true});
+      }catch(_){}
+    }
+    res.json({ status:'success', message:`KYC ${action} - ${ns}` });
+  }catch(e){
+    console.error('delegate kyc action', e.message);
+    res.status(500).json({ error:e.message });
+  }finally{ if(conn) await close(conn); }
+});
 
+// POST /api/delegate/campaigns/:id/:action - pause / suspend / resume / feature / approve / query
+router.post('/campaigns/:id/:action', anyRole, async (req,res)=>{
+  let conn;
+  try{
+    const id=req.params.id;
+    const act=req.params.action;
+    conn=await db.getConnection();
+    if(act==='feature'){
+      await conn.execute(`UPDATE ASKKIN.CAMPAIGNS SET IS_FEATURED=1 WHERE ID=:id`, {id}, {autoCommit:true});
+      return res.json({ status:'success', message:'Featured' });
+    }
+    let ns='live';
+    if(act==='approve') ns='live';
+    else if(act==='suspend') ns='suspended';
+    else if(act==='pause') ns='paused';
+    else if(act==='resume') ns='live';
+    else if(act==='query') ns='queried';
+    else if(act==='reject') ns='rejected';
+    await conn.execute(`UPDATE ASKKIN.CAMPAIGNS SET STATUS=:s WHERE ID=:id`, {s:ns, id}, {autoCommit:true});
+    res.json({ status:'success', message:`Campaign ${act} - ${ns}` });
+  }catch(e){
+    console.error('delegate campaigns action', e.message);
+    res.status(500).json({ error:e.message });
+  }finally{ if(conn) await close(conn); }
+});
+
+module.exports=router;

@@ -1,281 +1,287 @@
+// routes/admin.js - FULL CLEAN - Universal (Admin = Delegate logic, admin endpoints)
+// FIX EXPIRED: Live excludes date-expired, Expired includes date-expired.
+//  A campaign is date-expired if NOT ongoing AND CREATED_AT + DURATION_DAYS < SYSDATE.
+//  STATUS is never auto-updated - expiry is computed on read so Paused/Suspended stay intact.
+// FIX KYC: KYC = pending AND (all 3 docs OR a pending/queried campaign).
+//  Account-only users (e.g. Frank: no docs, no campaign) go to /interested, NOT KYC.
+// FIX CLOB: Docs are CLOBs - NEVER TRIM / compare them in SQL (ORA-00932). Filter in JS.
+
 const express = require('express');
 const router = express.Router();
+
 const db = require('../config/db');
 const oracledb = require('oracledb');
-const jwt = require('jsonwebtoken');
-const bcrypt = require('bcryptjs');
-const { ownerOnly } = require('../middleware/rbac');
+const { anyRole } = require('../middleware/rbac');
+oracledb.fetchAsString = [ oracledb.CLOB ];
 
-// ================= HEALTH - public, no auth =================
-router.get('/health', async (req,res)=>{
-  let conn;
+// Shared expiry logic - MUST match routes/campaigns.js exactly
+const IS_EXPIRED_DATE = `(NVL(IS_ONGOING,0)=0 AND NVL(DURATION_DAYS,30) <> 0 AND CAST(CREATED_AT AS DATE) + NVL(DURATION_DAYS,30) < SYSDATE)`;
+const NOT_EXPIRED = `NOT (${IS_EXPIRED_DATE})`;
+
+async function close(conn){ if(conn) try{ await conn.close(); }catch(_){} }
+function toPlain(rows){
+  if(!rows) return [];
+  return rows.map(r=>{
+    const o={}; for(const k in r){ let v=r[k]; if(v==null){o[k]=v;continue;} if(typeof v==='object'){ const tn=v.constructor?v.constructor.name:''; if(tn==='Lob'){ try{ o[k]=v.toString(); }catch(_){ o[k]=null; } continue; } if(v instanceof Date){ o[k]=v.toISOString(); continue; } } o[k]=v; } return o;
+  });
+}
+function isDateExpiredJS(c){
+  if(!c) return false;
+  const ongoing = Number(c.IS_ONGOING ?? c.isOngoing ?? 0) === 1;
+  const dur = Number(c.DURATION_DAYS ?? c.durationDays ?? c.duration ?? 30);
+  if(ongoing || !dur || dur === 0) return false;
+  const created = c.CREATED_AT || c.createdAt || c.created_at;
+  if(!created) return false;
+  const end = new Date(created); end.setDate(end.getDate() + dur);
+  return end < new Date();
+}
+function hasDoc(v){ return v != null && String(v).trim() !== ''; }
+function isKycReadyJS(u, pendingCreatorIds){
+  const hasAll = hasDoc(u.ID_DOC_PATH) && hasDoc(u.SELFIE_PATH) && hasDoc(u.LC_LETTER_PATH);
+  const hasPendingCamp = pendingCreatorIds && pendingCreatorIds.has(String(u.ID));
+  return hasAll || hasPendingCamp;
+}
+async function getPendingCreatorIds(conn){
   try{
-    let oracleStatus = { status: 'ok', message: 'Oracle DB connected' };
-    try{
-      conn = await db.getConnection();
-      await conn.execute(`SELECT 1 FROM DUAL`);
-    }catch(e){
-      oracleStatus = { status: 'frozen', message: 'Oracle down: '+e.message };
-    } finally { if(conn) try{await conn.close();}catch(_){} conn=null; }
+    const r = await conn.execute(`SELECT CREATOR_ID FROM ASKKIN.CAMPAIGNS WHERE LOWER(TRIM(STATUS)) IN ('pending','queried') AND NVL(STATUS,'') <> 'deleted'`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+    return new Set(toPlain(r.rows).map(x => String(x.CREATOR_ID)));
+  }catch(_){ return new Set(); }
+}
+async function getLiveCreatorIds(conn){
+  try{
+    const r = await conn.execute(`SELECT CREATOR_ID FROM ASKKIN.CAMPAIGNS WHERE LOWER(TRIM(STATUS)) IN ('live','approved') AND NVL(STATUS,'') <> 'deleted'`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+    return new Set(toPlain(r.rows).map(x => String(x.CREATOR_ID)));
+  }catch(_){ return new Set(); }
+}
+async function getPendingUsers(conn){
+  const r = await conn.execute(`SELECT ID, FULL_NAME, EMAIL, PHONE, ID_TYPE, ID_NUMBER, MOBILE_MONEY_NAME, MOBILE_MONEY_NUMBER, PROVIDER, KYC_STATUS, ID_DOC_PATH, SELFIE_PATH, LC_LETTER_PATH, LC_LETTER_NAME, CREATED_AT FROM ASKKIN.USERS WHERE KYC_STATUS='pending' ORDER BY CREATED_AT DESC`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+  return toPlain(r.rows);
+}
+function interestedStage(u, camps){
+  if(camps && camps.length > 0) return 'Campaign started';
+  if(hasDoc(u.ID_DOC_PATH) || hasDoc(u.SELFIE_PATH) || hasDoc(u.LC_LETTER_PATH)) return 'KYC started';
+  return 'Account only';
+}
+function daysIdle(u){
+  if(!u.CREATED_AT) return 0;
+  const d = (new Date() - new Date(u.CREATED_AT)) / 86400000;
+  return Math.max(0, Math.floor(d));
+}
 
-    const pesapalStatus = process.env.PESAPAL_CONSUMER_KEY
-  ? { status: 'ok', message: 'Pesapal key present', expiry: 'token refresh every 60m' }
-     : { status: 'frozen', message: 'PESAPAL_CONSUMER_KEY missing in .env' };
-
-    const ngrokUrl = process.env.NGROK_URL || process.env.PESAPAL_IPN_URL || '';
-    const ngrokStatus = ngrokUrl.includes('ngrok') || ngrokUrl.startsWith('https')
-  ? { status: 'ok', message: 'IPN URL set', url: ngrokUrl }
-     : { status: 'frozen', message: 'NGROK_URL / PESAPAL_IPN_URL not set', url: ngrokUrl||'not set' };
-
-    let payoutCount = 0;
-    try{
-      conn = await db.getConnection();
-      const r = await conn.execute(`SELECT COUNT(*) as CNT FROM ASKKIN.CAMPAIGNS WHERE PAYOUT_MOMO_NUMBER IS NOT NULL`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-      payoutCount = r.rows[0]?.CNT || 0;
-    }catch(_){} finally { if(conn) try{await conn.close();}catch(_){} }
-
-    const health = {
-      pesapal: pesapalStatus,
-      oracle: oracleStatus,
-      ngrok: ngrokStatus,
-      payout: { status: 'ok', queue: payoutCount },
-      serverTime: new Date().toISOString(),
-      uptime: process.uptime()
-    };
-    res.json({ status: 'success', health });
-  }catch(e){
-    res.status(500).json({ error: e.message });
-  }
+router.get('/health', anyRole, async (req,res)=>{
+  try{
+    let oracleOk=true;
+    let conn;
+    try{ conn=await db.getConnection(); await conn.execute(`SELECT 1 FROM DUAL`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); }catch(e){ oracleOk=false; } finally{ if(conn) await close(conn); }
+    res.json({ health:{ oracle:{ status: oracleOk?'ok':'error' }, api:'up' }, light:'green', check:`All good`, timestamp:new Date().toISOString() });
+  }catch(e){ res.json({ health:{ oracle:{ status:'error' }, api:'up' } }); }
 });
-
-router.get('/health/delegate', async (req,res)=>{
-  try{
-    let conn; let oracleOk = true;
-    try{ conn = await db.getConnection(); await conn.execute(`SELECT 1 FROM DUAL`); }catch(_){ oracleOk = false; } finally { if(conn) try{await conn.close();}catch(_){} }
-    const hasKey =!!process.env.PESAPAL_CONSUMER_KEY;
-    const hasUrl =!!(process.env.NGROK_URL || process.env.PESAPAL_IPN_URL);
-    const allOk = oracleOk && hasKey && hasUrl;
-    res.json({ light: allOk? 'green' : 'yellow', emoji: allOk? '🟢' : '🟡', message: allOk? 'All systems operational - Ready for Monday payout' : `Check: ${!oracleOk?'Oracle ':''}${!hasKey?'Pesapal ':''}${!hasUrl?'Ngrok ':''}`, cards: [] });
-  }catch(e){ res.json({ light: 'red', emoji: '🔴', message: 'Health check failed: '+e.message }); }
-});
-
-// ========== STATS - NOW WITH DONATIONS TODAY + WEEK LIKE DELEGATE ==========
-router.get('/stats', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn = await db.getConnection();
-    const del = await conn.execute(`SELECT COUNT(*) as TOTAL, SUM(CASE WHEN IS_ACTIVE=1 THEN 1 ELSE 0 END) as ACTIVE FROM ASKKIN.DELEGATES`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-    const camp = await conn.execute(`SELECT COUNT(*) as TOTAL FROM ASKKIN.CAMPAIGNS`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}).catch(()=>({rows:[{TOTAL:0}]}));
-    const kyc = await conn.execute(`SELECT COUNT(*) as TOTAL FROM ASKKIN.USERS WHERE KYC_STATUS='pending'`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}).catch(()=>({rows:[{TOTAL:0}]}));
-
-    // Donations Today - SUCCESS only, same as delegate dashboard
-    let todayCount = 0, todayAmount = 0, todayBen = 0;
-    let weekCount = 0, weekAmount = 0, weekBen = 0;
+router.get('/delegates', anyRole, async (req,res)=>{
+  let conn; try{
+    conn=await db.getConnection();
+    let rows=[];
     try{
-      const todayRes = await conn.execute(
-        `SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT, NVL(SUM(BENEFICIARY_AMOUNT),0) as BEN_AMT
-         FROM ASKKIN.DONATIONS
-         WHERE STATUS='SUCCESS' AND TRUNC(CREATED_AT)=TRUNC(SYSDATE)`,
-        {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}
-      );
-      todayCount = todayRes.rows[0]?.CNT || 0;
-      todayAmount = Number(todayRes.rows[0]?.AMT || 0);
-      todayBen = Number(todayRes.rows[0]?.BEN_AMT || 0);
-    }catch(e){ /* table may be DONATIONS without schema prefix */ 
-      try{
-        const todayRes2 = await conn.execute(
-          `SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT, NVL(SUM(BENEFICIARY_AMOUNT),0) as BEN_AMT
-           FROM DONATIONS WHERE STATUS='SUCCESS' AND TRUNC(CREATED_AT)=TRUNC(SYSDATE)`,
-          {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}
-        );
-        todayCount = todayRes2.rows[0]?.CNT || 0;
-        todayAmount = Number(todayRes2.rows[0]?.AMT || 0);
-        todayBen = Number(todayRes2.rows[0]?.BEN_AMT || 0);
-      }catch(_){}
-    }
-
-    try{
-      const weekRes = await conn.execute(
-        `SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT, NVL(SUM(BENEFICIARY_AMOUNT),0) as BEN_AMT
-         FROM ASKKIN.DONATIONS WHERE STATUS='SUCCESS' AND CREATED_AT >= SYSDATE - 7`,
-        {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}
-      );
-      weekCount = weekRes.rows[0]?.CNT || 0;
-      weekAmount = Number(weekRes.rows[0]?.AMT || 0);
-      weekBen = Number(weekRes.rows[0]?.BEN_AMT || 0);
+      const r=await conn.execute(`SELECT * FROM ASKKIN.DELEGATES`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+      const all=toPlain(r.rows).map(d=> ({ ...d, NAME: d.NAME || d.FULL_NAME || d.EMAIL || '', FULL_NAME: d.FULL_NAME || d.NAME || d.EMAIL || '', EMAIL: d.EMAIL || '' }));
+      rows=all.filter(d=> Number(d.IS_ACTIVE)!==0);
+      return res.json({ status:'success', delegates: rows, total: all.length, active: rows.length });
     }catch(e){
+      console.error('delegates SELECT * failed', e.message);
       try{
-        const weekRes2 = await conn.execute(
-          `SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT, NVL(SUM(BENEFICIARY_AMOUNT),0) as BEN_AMT
-           FROM DONATIONS WHERE STATUS='SUCCESS' AND CREATED_AT >= SYSDATE - 7`,
-          {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}
-        );
-        weekCount = weekRes2.rows[0]?.CNT || 0;
-        weekAmount = Number(weekRes2.rows[0]?.AMT || 0);
-        weekBen = Number(weekRes2.rows[0]?.BEN_AMT || 0);
-      }catch(_){}
-    }
-
-    res.json({
-      status: 'success',
-      stats: {
-        totalDelegates: del.rows[0].TOTAL || 0,
-        activeDelegates: del.rows[0].ACTIVE || 0,
-        totalCampaigns: camp.rows[0].TOTAL || 0,
-        activeCampaigns: camp.rows[0].TOTAL || 0,
-        pendingKyc: kyc.rows[0].TOTAL || 0,
-        // Donations - matches AdminDashboard_with_donations.jsx expectations + delegate
-        donationsToday: todayCount,
-        donationsTodayCount: todayCount,
-        todayCount,
-        todayAmount,
-        donationsTodayAmount: todayAmount,
-        todayBenAmount: todayBen,
-        donationsWeek: weekCount,
-        donationsWeekCount: weekCount,
-        weekCount,
-        weekAmount,
-        donationsWeekAmount: weekAmount,
-        weekBenAmount: weekBen
+        const c=await conn.execute(`SELECT COLUMN_NAME FROM USER_TAB_COLUMNS WHERE TABLE_NAME='DELEGATES' ORDER BY COLUMN_ID`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+        const cols=toPlain(c.rows).map(x=>x.COLUMN_NAME).join(', ');
+        return res.json({ status:'error', delegates: [], error: 'DELEGATES columns: '+cols+' | '+e.message });
+      }catch(e2){
+        return res.json({ status:'error', delegates: [], error: e.message });
       }
-    });
-  }catch(e){
-    console.error('admin /stats error', e.message);
-    res.status(500).json({error:e.message});
-  }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
+    }
+  }catch(e){ console.error('delegates outer', e); return res.json({ status:'error', delegates: [], error: e.message }); }
+  finally{ if(conn) await close(conn); }
 });
-
-// Explicit summary endpoint - frontend fallback
-router.get('/donations/summary', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn = await db.getConnection();
+router.delete('/delegates/:id', anyRole, async (req,res)=>{
+  let conn; try{
+    conn=await db.getConnection();
+    await conn.execute(`UPDATE ASKKIN.DELEGATES SET IS_ACTIVE=0 WHERE ID=:id`, {id:req.params.id}, {autoCommit:true});
+    res.json({ status:'success' });
+  }catch(e){ res.status(500).json({ error:e.message }); } finally{ if(conn) await close(conn); }
+});
+router.get('/stats', anyRole, async (req,res)=>{
+  let conn; try{
+    conn=await db.getConnection();
+    let total=0, live=0, pend=0, kyc=0, interested=0;
+    try{ const r=await conn.execute(`SELECT COUNT(*) CNT FROM ASKKIN.CAMPAIGNS WHERE NVL(STATUS,'') != 'deleted'`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); total=Number(r.rows[0].CNT); }catch(_){ try{ const r=await conn.execute(`SELECT COUNT(*) CNT FROM ASKKIN.CAMPAIGNS`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); total=Number(r.rows[0].CNT); }catch(_){} }
+    try{ const r=await conn.execute(`SELECT COUNT(*) CNT FROM ASKKIN.CAMPAIGNS WHERE (LOWER(TRIM(STATUS)) LIKE '%live%' OR LOWER(TRIM(STATUS))='approved') AND ${NOT_EXPIRED}`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); live=Number(r.rows[0].CNT); }catch(_){}
+    try{ const r=await conn.execute(`SELECT COUNT(*) CNT FROM ASKKIN.CAMPAIGNS WHERE LOWER(TRIM(STATUS)) LIKE '%pend%'`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); pend=Number(r.rows[0].CNT); }catch(_){}
+    try{
+      const pendUsers = await getPendingUsers(conn);
+      const pendIds = await getPendingCreatorIds(conn);
+      const liveIds = await getLiveCreatorIds(conn);
+      kyc = pendUsers.filter(u => isKycReadyJS(u, pendIds)).length;
+      interested = pendUsers.filter(u => !isKycReadyJS(u, pendIds) && !liveIds.has(String(u.ID))).length;
+    }catch(e){ console.error('stats kyc/interested', e.message); }
     let todayCount=0, todayAmount=0, weekCount=0, weekAmount=0;
+    try{ const r=await conn.execute(`SELECT COUNT(*) CNT, NVL(SUM(AMOUNT),0) AMT FROM ASKKIN.DONATIONS WHERE TRUNC(CREATED_AT)=TRUNC(SYSDATE) AND STATUS IN ('SUCCESS','COMPLETED')`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); todayCount=Number(r.rows[0].CNT||0); todayAmount=Number(r.rows[0].AMT||0); }catch(_){}
+    try{ const r=await conn.execute(`SELECT COUNT(*) CNT, NVL(SUM(AMOUNT),0) AMT FROM ASKKIN.DONATIONS WHERE TRUNC(CREATED_AT) >= TRUNC(SYSDATE)-6 AND STATUS IN ('SUCCESS','COMPLETED')`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); weekCount=Number(r.rows[0].CNT||0); weekAmount=Number(r.rows[0].AMT||0); }catch(_){}
+    res.json({ stats:{ totalCampaigns: total, liveCampaigns: live, pendingCampaigns: pend, kycPending: kyc, interestedPending: interested, todayCount, todayAmount, weekCount, weekAmount } });
+  }catch(e){ res.json({ stats:{ totalCampaigns:0 } }); } finally{ if(conn) await close(conn); }
+});
+router.get('/chart', anyRole, async (req,res)=>{
+  let conn; try{
+    conn=await db.getConnection();
+    const range=(req.query.range||'weekly').toLowerCase();
+    let days=7; if(range==='monthly') days=30; if(range==='quarterly') days=90;
+    const r=await conn.execute(`SELECT TRUNC(CREATED_AT) D, COUNT(*) CNT, NVL(SUM(AMOUNT),0) AMT FROM ASKKIN.DONATIONS WHERE CREATED_AT >= SYSDATE-:d AND STATUS IN ('SUCCESS','COMPLETED') GROUP BY TRUNC(CREATED_AT) ORDER BY TRUNC(CREATED_AT)`, {d:days}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+    const data=toPlain(r.rows).map(row=>({ date: row.D, count: Number(row.CNT||0), amount: Number(row.AMT||0) }));
+    res.json({ data });
+  }catch(e){ res.json({ data: [] }); } finally{ if(conn) await close(conn); }
+});
+
+router.get('/kyc/with-campaigns', anyRole, async (req,res)=>{
+  let conn; try{
+    conn=await db.getConnection();
+    let users=[];
     try{
-      const t = await conn.execute(`SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT FROM ASKKIN.DONATIONS WHERE STATUS='SUCCESS' AND TRUNC(CREATED_AT)=TRUNC(SYSDATE)`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-      todayCount = t.rows[0]?.CNT||0; todayAmount = Number(t.rows[0]?.AMT||0);
-      const w = await conn.execute(`SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT FROM ASKKIN.DONATIONS WHERE STATUS='SUCCESS' AND CREATED_AT >= SYSDATE-7`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-      weekCount = w.rows[0]?.CNT||0; weekAmount = Number(w.rows[0]?.AMT||0);
-    }catch{
-      const t = await conn.execute(`SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT FROM DONATIONS WHERE STATUS='SUCCESS' AND TRUNC(CREATED_AT)=TRUNC(SYSDATE)`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-      todayCount = t.rows[0]?.CNT||0; todayAmount = Number(t.rows[0]?.AMT||0);
-      const w = await conn.execute(`SELECT COUNT(*) as CNT, NVL(SUM(AMOUNT),0) as AMT FROM DONATIONS WHERE STATUS='SUCCESS' AND CREATED_AT >= SYSDATE-7`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-      weekCount = w.rows[0]?.CNT||0; weekAmount = Number(w.rows[0]?.AMT||0);
-    }
-    res.json({ todayCount, todayAmount, weekCount, weekAmount });
-  }catch(e){ res.status(500).json({error:e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
-});
-
-// ========== DELEGATES - PERMANENT ==========
-router.post('/delegates', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    const {name,email,phone,role,password} = req.body;
-    if(!name ||!email) return res.status(400).json({error:'name and email required'});
-    const finalRole = (role||'delegate').toLowerCase();
-    let hash = null;
-    if(password) hash = await bcrypt.hash(password, 10);
-    const delegateToken = jwt.sign({email: email.toLowerCase(), role: finalRole, persistent: true}, process.env.JWT_SECRET||'secret', {expiresIn: `10y`});
-    conn = await db.getConnection();
-    const exists = await conn.execute(`SELECT ID FROM ASKKIN.DELEGATES WHERE LOWER(EMAIL)=LOWER(:e)`, {e: email.toLowerCase()}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-    if(exists.rows.length>0){
-      if(hash){
-        await conn.execute(`UPDATE ASKKIN.DELEGATES SET NAME=:n, PHONE=:p, ROLE=:r, IS_ACTIVE=1, EXPIRES_AT=NULL, PASSWORD_HASH=:h, CREATED_BY=:c WHERE LOWER(EMAIL)=LOWER(:e)`,
-          {n: name, p: phone||null, r: finalRole, h: hash, c: req.user.email, e: email.toLowerCase()}, {autoCommit:true});
-      } else {
-        await conn.execute(`UPDATE ASKKIN.DELEGATES SET NAME=:n, PHONE=:p, ROLE=:r, IS_ACTIVE=1, EXPIRES_AT=NULL, CREATED_BY=:c WHERE LOWER(EMAIL)=LOWER(:e)`,
-          {n: name, p: phone||null, r: finalRole, c: req.user.email, e: email.toLowerCase()}, {autoCommit:true});
-      }
-    } else {
-      if(!hash) return res.status(400).json({error:'Password required for new delegate'});
-      await conn.execute(`INSERT INTO ASKKIN.DELEGATES (ID, NAME, EMAIL, PHONE, ROLE, PASSWORD_HASH, IS_ACTIVE, EXPIRES_AT, CREATED_BY, CREATED_AT) VALUES (SYS_GUID(), :n, :e, :p, :r, :h, 1, NULL, :c, SYSTIMESTAMP)`,
-        {n: name, e: email.toLowerCase(), p: phone||null, r: finalRole, h: hash, c: req.user.email}, {autoCommit:true});
-    }
-    const r = await conn.execute(`SELECT ID, NAME, EMAIL, PHONE, ROLE, IS_ACTIVE, EXPIRES_AT, CREATED_BY FROM ASKKIN.DELEGATES WHERE LOWER(EMAIL)=LOWER(:e)`, {e: email.toLowerCase()}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-    res.json({status:'success', persistent: true, message: 'Delegate active permanently', delegate: {...r.rows[0], token: delegateToken}});
-  }catch(e){ console.error('CREATE DELEGATE ERROR', e); res.status(500).json({error: e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
-});
-
-router.get('/delegates', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn=await db.getConnection();
-    const r=await conn.execute(`SELECT ID, NAME, EMAIL, PHONE, ROLE, IS_ACTIVE, CREATED_AT, EXPIRES_AT, CREATED_BY FROM ASKKIN.DELEGATES WHERE IS_ACTIVE=1 ORDER BY CREATED_AT DESC`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-    res.json({status:'success', delegates: r.rows});
-  }catch(e){ res.status(500).json({error:e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
-});
-
-router.get('/export', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn=await db.getConnection();
-    const r=await conn.execute(`SELECT NAME, EMAIL, PHONE, ROLE, IS_ACTIVE, CREATED_AT, EXPIRES_AT, CREATED_BY FROM ASKKIN.DELEGATES ORDER BY CREATED_AT DESC`, {}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
-    res.json({status:'success', exportedBy: req.user.email, count: r.rows.length, delegates: r.rows});
-  }catch(e){ res.status(500).json({error:e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
-});
-
-router.delete('/delegates/:id', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn=await db.getConnection();
-    await conn.execute(`UPDATE ASKKIN.DELEGATES SET IS_ACTIVE=0 WHERE ID=:id`, {id: req.params.id}, {autoCommit:true});
-    res.json({status:'success', message: 'Delegate manually revoked'});
-  }catch(e){ res.status(500).json({error:e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
-});
-
-// ========== KYC - MANUAL VERIFICATION ==========
-router.get('/kyc/pending', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn = await db.getConnection();
-    let rows = [];
-    try{
-      const r = await conn.execute(`SELECT ID, FULL_NAME, EMAIL, MOBILE_MONEY_NUMBER, MOBILE_MONEY_NAME, PROVIDER, ID_TYPE, ID_NUMBER, ID_DOC_PATH, SELFIE_PATH, KYC_STATUS FROM ASKKIN.USERS WHERE KYC_STATUS='pending'`, [], {outFormat: oracledb.OUT_FORMAT_OBJECT});
-      rows = r.rows;
+      users = await getPendingUsers(conn);
+      const pendIds = await getPendingCreatorIds(conn);
+      users = users.filter(u => isKycReadyJS(u, pendIds));
     }catch(e){
+      console.error('kyc/with-campaigns fetch', e.message);
+      users=[];
+    }
+    for(let u of users){
       try{
-        const r2 = await conn.execute(`SELECT ID, FULL_NAME, EMAIL, MOBILE_MONEY_NUMBER, MOBILE_MONEY_NAME, PROVIDER, ID_TYPE, ID_NUMBER, ID_DOC_PATH, SELFIE_PATH, STATUS as KYC_STATUS FROM ASKKIN.KYC_SUBMISSIONS WHERE STATUS='pending'`, [], {outFormat: oracledb.OUT_FORMAT_OBJECT});
-        rows = r2.rows;
-      }catch(e2){ rows = []; }
+        let camps=[];
+        try{
+          const cr=await conn.execute(`SELECT ID, TITLE, CATEGORY, DESCRIPTION, GOAL, STATUS, IMAGE, PAYOUT_METHOD, PAYOUT_PROVIDER, PAYOUT_MOMO_NUMBER, PAYOUT_NAME, BANK_NAME, BANK_ACCOUNT_NUMBER, BANK_ACCOUNT_NAME, IS_FEATURED, FEATURED, CREATED_AT, CREATOR_ID, DURATION_DAYS, IS_ONGOING, TOWN_CITY FROM ASKKIN.CAMPAIGNS WHERE CREATOR_ID=:id AND NVL(STATUS,'') != 'deleted' ORDER BY CREATED_AT DESC`, {id:u.ID}, {outFormat: oracledb.OUT_FORMAT_OBJECT, fetchInfo: { IMAGE: { type: oracledb.STRING }, DESCRIPTION: { type: oracledb.STRING } } });
+          camps=toPlain(cr.rows);
+        }catch(e){
+          console.log('kyc full failed', e.message);
+          try{
+            const cr=await conn.execute(`SELECT ID, TITLE, CATEGORY, DESCRIPTION, GOAL, STATUS, IMAGE, CREATED_AT, CREATOR_ID FROM ASKKIN.CAMPAIGNS WHERE CREATOR_ID=:id AND NVL(STATUS,'') != 'deleted' ORDER BY CREATED_AT DESC`, {id:u.ID}, {outFormat: oracledb.OUT_FORMAT_OBJECT, fetchInfo: { IMAGE: { type: oracledb.STRING } } });
+            camps=toPlain(cr.rows);
+          }catch(e2){
+            const cr=await conn.execute(`SELECT ID, TITLE, CATEGORY, DESCRIPTION, GOAL, STATUS, CREATED_AT, CREATOR_ID FROM ASKKIN.CAMPAIGNS WHERE CREATOR_ID=:id ORDER BY CREATED_AT DESC`, {id:u.ID}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+            camps=toPlain(cr.rows);
+          }
+        }
+        camps = camps.map(c=> Object.assign({}, c, {
+          PAYOUT_MOMO_NUMBER_FALLBACK: c.PAYOUT_MOMO_NUMBER || u.MOBILE_MONEY_NUMBER || u.PHONE || 'N/A',
+          PAYOUT_NAME_FALLBACK: c.PAYOUT_NAME || c.BANK_ACCOUNT_NAME || u.MOBILE_MONEY_NAME || u.FULL_NAME || 'N/A',
+          OWNER_NAME: u.FULL_NAME,
+          OWNER_EMAIL: u.EMAIL,
+          DURATION_DAYS_RESOLVED: c.DURATION_DAYS || 60,
+          STORY_RESOLVED: c.DESCRIPTION || 'No story',
+          TOWN_CITY_RESOLVED: c.TOWN_CITY || ''
+        }));
+        u.CAMPAIGNS=camps;
+        console.log(`Admin User ${u.ID} has ${camps.length} campaigns`);
+      }catch(e){ u.CAMPAIGNS=[]; console.log('kyc attach error', e.message); }
     }
-    res.json({kyc: rows});
-  }catch(e){ res.status(500).json({error:e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
+    res.json({ kyc: users });
+  }catch(e){ console.error('kyc/with-campaigns', e); res.status(500).json({ error:e.message }); } finally{ if(conn) await close(conn); }
 });
 
-router.post('/kyc/:id/approve', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn = await db.getConnection();
+// NEW: Interested / follow-ups - registered, not KYC-ready, no live campaign
+router.get('/interested', anyRole, async (req,res)=>{
+  let conn; try{
+    conn=await db.getConnection();
+    let users = await getPendingUsers(conn);
+    const pendIds = await getPendingCreatorIds(conn);
+    const liveIds = await getLiveCreatorIds(conn);
+    users = users.filter(u => !isKycReadyJS(u, pendIds) && !liveIds.has(String(u.ID)));
+    for(let u of users){
+      let camps=[];
+      try{
+        const cr=await conn.execute(`SELECT ID, TITLE, STATUS, CREATED_AT FROM ASKKIN.CAMPAIGNS WHERE CREATOR_ID=:id AND NVL(STATUS,'') != 'deleted' ORDER BY CREATED_AT DESC`, {id:u.ID}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+        camps=toPlain(cr.rows);
+      }catch(_){ camps=[]; }
+      u.CAMPAIGNS=camps;
+      u.STAGE=interestedStage(u, camps);
+      u.DAYS_IDLE=daysIdle(u);
+      u.DOCS_UPLOADED=[u.ID_DOC_PATH, u.SELFIE_PATH, u.LC_LETTER_PATH].filter(hasDoc).length;
+    }
+    res.json({ interested: users });
+  }catch(e){ console.error('interested', e); res.status(500).json({ error:e.message }); } finally{ if(conn) await close(conn); }
+});
+
+router.get('/campaigns/:status', anyRole, async (req,res)=>{
+  let conn; try{
+    conn=await db.getConnection();
+    const status=(req.params.status||'').toLowerCase().trim();
+    let where='';
+    if(status==='pending') where="LOWER(TRIM(STATUS)) LIKE '%pend%'";
+    else if(status==='live') where=`(LOWER(TRIM(STATUS)) LIKE '%live%' OR LOWER(TRIM(STATUS))='approved') AND ${NOT_EXPIRED}`;
+    else if(status==='paused') where="LOWER(TRIM(STATUS)) LIKE '%paus%'";
+    else if(status==='expired') where=`(LOWER(TRIM(STATUS)) LIKE '%expir%' OR ((LOWER(TRIM(STATUS)) LIKE '%live%' OR LOWER(TRIM(STATUS))='approved') AND ${IS_EXPIRED_DATE}))`;
+    else if(status==='suspended') where="LOWER(TRIM(STATUS)) LIKE '%suspend%'";
+    else where="LOWER(TRIM(STATUS))=:s";
+    where += " AND NVL(STATUS,'') != 'deleted'";
     try{
-      await conn.execute(`UPDATE ASKKIN.USERS SET KYC_STATUS='approved' WHERE ID=:id`, {id: req.params.id}, {autoCommit:true});
-    }catch{
-      await conn.execute(`UPDATE ASKKIN.KYC_SUBMISSIONS SET STATUS='approved' WHERE ID=:id`, {id: req.params.id}, {autoCommit:true});
+      const params = (status==='pending'||status==='live'||status==='paused'||status==='expired'||status==='suspended') ? {} : {s:status};
+      const sql = `SELECT ID, TITLE, CATEGORY, DESCRIPTION, GOAL, STATUS, IMAGE, PAYOUT_METHOD, PAYOUT_PROVIDER, PAYOUT_MOMO_NUMBER, PAYOUT_NAME, BANK_NAME, BANK_ACCOUNT_NUMBER, BANK_ACCOUNT_NAME, IS_FEATURED, FEATURED, CREATED_AT, CREATOR_ID, DURATION_DAYS, IS_ONGOING, TOWN_CITY FROM ASKKIN.CAMPAIGNS WHERE ${where} ORDER BY CREATED_AT DESC FETCH FIRST 100 ROWS ONLY`;
+      const opts = {outFormat: oracledb.OUT_FORMAT_OBJECT, fetchInfo: { IMAGE: { type: oracledb.STRING }, DESCRIPTION: { type: oracledb.STRING } } };
+      const r=await conn.execute(sql, params, opts);
+      let campaigns=toPlain(r.rows).map(c=> Object.assign({}, c, { DURATION_DAYS_RESOLVED: c.DURATION_DAYS||60, STORY_RESOLVED: c.DESCRIPTION||'No story', TOWN_CITY_RESOLVED: c.TOWN_CITY||'', PAYOUT_MOMO_NUMBER_FALLBACK: c.PAYOUT_MOMO_NUMBER||'N/A', PAYOUT_NAME_FALLBACK: c.PAYOUT_NAME||c.BANK_ACCOUNT_NAME||'N/A' }));
+      for(let c of campaigns){
+        if((!c.PAYOUT_MOMO_NUMBER || c.PAYOUT_MOMO_NUMBER==='N/A') || !c.CREATOR_NAME){
+          try{
+            let ur=null;
+            try{ const r2=await conn.execute(`SELECT FULL_NAME, EMAIL, PHONE, MOBILE_MONEY_NUMBER, MOBILE_MONEY_NAME FROM ASKKIN.USERS WHERE ID=:id`, {id:c.CREATOR_ID}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); ur=toPlain(r2.rows)[0]; }catch(_){}
+            if(!ur && c.CREATOR_ID && String(c.CREATOR_ID).includes('@')){
+              try{ const r3=await conn.execute(`SELECT FULL_NAME, EMAIL, PHONE, MOBILE_MONEY_NUMBER, MOBILE_MONEY_NAME FROM ASKKIN.USERS WHERE LOWER(EMAIL)=LOWER(:e)`, {e:c.CREATOR_ID}, {outFormat: oracledb.OUT_FORMAT_OBJECT}); ur=toPlain(r3.rows)[0]; }catch(_){}
+            }
+            if(ur){
+              c.CREATOR_NAME = c.CREATOR_NAME || ur.FULL_NAME || ur.EMAIL;
+              c.FULL_NAME = c.FULL_NAME || ur.FULL_NAME;
+              if(!c.PAYOUT_MOMO_NUMBER || c.PAYOUT_MOMO_NUMBER==='N/A'){ c.PAYOUT_MOMO_NUMBER = ur.MOBILE_MONEY_NUMBER || ur.PHONE || 'N/A'; c.PAYOUT_MOMO_NUMBER_FALLBACK = c.PAYOUT_MOMO_NUMBER; }
+              if(!c.PAYOUT_NAME){ c.PAYOUT_NAME = ur.MOBILE_MONEY_NAME || ur.FULL_NAME || 'N/A'; c.PAYOUT_NAME_FALLBACK = c.PAYOUT_NAME; }
+            }
+          }catch(_){}
+        }
+      }
+      console.log(`admin campaigns/${status} -> ${campaigns.length}`);
+      res.json({ campaigns });
+    }catch(e){
+      console.log(`admin campaigns/${status} full failed ${e.message}, fallback minimal`);
+      const r=await conn.execute(`SELECT ID, TITLE, CATEGORY, DESCRIPTION, GOAL, STATUS, CREATED_AT, CREATOR_ID, DURATION_DAYS, IS_ONGOING FROM ASKKIN.CAMPAIGNS WHERE ${where} ORDER BY CREATED_AT DESC FETCH FIRST 100 ROWS ONLY`, (status==='pending'||status==='live'||status==='paused'||status==='expired'||status==='suspended') ? {} : {s:status}, {outFormat: oracledb.OUT_FORMAT_OBJECT});
+      let campaigns=toPlain(r.rows).map(c=> Object.assign({}, c, { DURATION_DAYS_RESOLVED: 60, STORY_RESOLVED: c.DESCRIPTION||'No story', TOWN_CITY_RESOLVED: '', PAYOUT_MOMO_NUMBER_FALLBACK: 'N/A' }));
+      if(status==='pending') campaigns=campaigns.filter(c=> String(c.STATUS||'').toLowerCase().includes('pend'));
+      if(status==='live') campaigns=campaigns.filter(c=> (String(c.STATUS||'').toLowerCase().includes('live') || String(c.STATUS||'').toLowerCase().includes('approv')) && !isDateExpiredJS(c));
+      if(status==='expired') campaigns=campaigns.filter(c=> String(c.STATUS||'').toLowerCase().includes('expir') || ((String(c.STATUS||'').toLowerCase().includes('live') || String(c.STATUS||'').toLowerCase().includes('approv')) && isDateExpiredJS(c)));
+      res.json({ campaigns });
     }
-    res.json({status:'success'});
-  }catch(e){ res.status(500).json({error:e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
+  }catch(e){ console.error('admin campaigns/'+req.params.status, e); res.status(500).json({ error:e.message }); } finally{ if(conn) await close(conn); }
 });
 
-router.post('/kyc/:id/reject', ownerOnly, async (req,res)=>{
-  let conn;
-  try{
-    conn = await db.getConnection();
-    try{
-      await conn.execute(`UPDATE ASKKIN.USERS SET KYC_STATUS='rejected' WHERE ID=:id`, {id: req.params.id}, {autoCommit:true});
-    }catch{
-      await conn.execute(`UPDATE ASKKIN.KYC_SUBMISSIONS SET STATUS='rejected' WHERE ID=:id`, {id: req.params.id}, {autoCommit:true});
-    }
-    res.json({status:'success'});
-  }catch(e){ res.status(500).json({error:e.message}); }
-  finally{ if(conn) try{await conn.close();}catch(_){} }
+router.post('/kyc/:id/:action', anyRole, async (req,res)=>{
+  let conn; try{
+    const id=req.params.id; const action=req.params.action;
+    conn=await db.getConnection();
+    let ns='pending';
+    if(action==='approve') ns='approved';
+    else if(action==='reject') ns='rejected';
+    else if(action==='query') ns='queried';
+    await conn.execute(`UPDATE ASKKIN.USERS SET KYC_STATUS=:s WHERE ID=:id`, {s:ns, id}, {autoCommit:true});
+    if(ns==='approved'){ try{ await conn.execute(`UPDATE ASKKIN.CAMPAIGNS SET STATUS='live' WHERE CREATOR_ID=:id AND (LOWER(TRIM(STATUS)) LIKE '%pend%' OR LOWER(TRIM(STATUS))='pending')`, {id}, {autoCommit:true}); }catch(_){} }
+    res.json({ status:'success', message:`KYC ${action} - ${ns}` });
+  }catch(e){ res.status(500).json({ error:e.message }); } finally{ if(conn) await close(conn); }
 });
 
-module.exports = router;
+router.post('/campaigns/:id/:action', anyRole, async (req,res)=>{
+  let conn; try{
+    const id=req.params.id; const act=req.params.action;
+    conn=await db.getConnection();
+    if(act==='feature'){ await conn.execute(`UPDATE ASKKIN.CAMPAIGNS SET IS_FEATURED=1 WHERE ID=:id`, {id}, {autoCommit:true}); return res.json({ status:'success', message:'Featured' }); }
+    let ns='live';
+    if(act==='approve') ns='live';
+    else if(act==='suspend') ns='suspended';
+    else if(act==='pause') ns='paused';
+    else if(act==='resume') ns='live';
+    else if(act==='query') ns='queried';
+    else if(act==='reject') ns='rejected';
+    await conn.execute(`UPDATE ASKKIN.CAMPAIGNS SET STATUS=:s WHERE ID=:id`, {s:ns, id}, {autoCommit:true});
+    res.json({ status:'success', message:`Campaign ${act} - ${ns}` });
+  }catch(e){ res.status(500).json({ error:e.message }); } finally{ if(conn) await close(conn); }
+});
 
+module.exports=router;

@@ -4,6 +4,14 @@
 const express = require('express');
 const { OAuth2Client } = require('google-auth-library');
 const jwt = require('jsonwebtoken');
+
+// SECURITY FIX: No fallback secret. JWT_SECRET is required.
+function getJwtSecret() {
+  const s = process.env.JWT_SECRET;
+  if (!s) throw new Error('Missing JWT_SECRET in .env');
+  return s;
+}
+
 const router = express.Router();
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '712171613624-fk3gotmff326fjdlpvcisb9k5hs5fo4b.apps.googleusercontent.com';
@@ -64,7 +72,7 @@ router.get('/google/callback', async (req,res) => {
     if(email === DELEGATE_EMAIL) role = 'delegate';
     const jwtToken = jwt.sign(
       { email, name: p.name, role, picture: p.picture, persistent: role === 'delegate' || role === 'owner' },
-      process.env.JWT_SECRET || 'askkin_secret',
+      getJwtSecret(),
       { expiresIn: role === 'delegate' || role === 'owner' ? '10y' : '7d' }
     );
     let redirectPath = '/dashboard';
@@ -98,7 +106,7 @@ router.post('/google', async (req,res)=>{
     if(email===DELEGATE_EMAIL) role='delegate';
     const token = jwt.sign(
       { email, name:p.name, role, picture: p.picture, persistent: role !== 'donor' }, 
-      process.env.JWT_SECRET||'askkin_secret', 
+      getJwtSecret(), 
       {expiresIn: role !== 'donor' ? '10y' : '7d'}
     );
     res.json({

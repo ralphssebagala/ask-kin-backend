@@ -16,12 +16,11 @@ function getToken(req) {
 }
 
 // SECURITY FIX: Strict verify only. No fallback secrets, no unsigned decode.
-// Old code tried: process.env.JWT_SECRET, 'askkin-secret-key-2024',
-// 'askkin-jwt-secret', 'ask-kin-jwt-2024' — anyone knowing any one of those
-// could forge any token. Worse, it then did jwt.decode() WITHOUT verify and
-// allowed anyone whose decoded (unverified) email matched an owner email.
-// That meant anyone could forge an owner token with no secret at all.
-// Now: JWT_SECRET is required, one secret only, signature must verify.
+// Old code tried several hardcoded fallback secrets, then fell back to
+// jwt.decode() WITHOUT verifying the signature and allowed anyone whose
+// decoded (unverified) email matched an owner email. That meant anyone
+// could forge an owner token with no secret at all.
+// Now: JWT_SECRET from .env is required, one secret only, signature must verify.
 // If JWT_SECRET is missing, fail closed (401).
 function verifyStrict(token) {
   const secret = process.env.JWT_SECRET;

@@ -19,7 +19,7 @@ const faqs = [
   { q: "Bank payout fields?", a: "Bank payout option: Bank name, Account name, Account number, Branch. Name must match ID. Aggregator follows fundraiser's lead - if fundraiser chose Bank, payout goes to bank in fundraiser's local currency. Monday 11AM if >=50k equiv. Internal selector, not donor choice.", keys: ["bank","bank account","bank payout","account number"] },
 ];
 
-const SYSTEM_PROMPT = `You are Ask Kin Assistant. Warm, concise, helpful. Answer ONLY from KB. Keep <180 words. Always mention fundraiser's local currency, not just UGX. Mention bank fields when relevant: Bank name, Account name, Number, Branch. LC1 is supporting doc only on web, we verify. KB:\n${faqs.map(f=>`Q: ${f.q}\nA: ${f.a}`).join('\n\n')}\nIf not in KB: "I'm still learning that. Please check FAQ at /faq or contact human support via Live Chat or WhatsApp wa.me/256780792170 (admin number private)." Never ask for PINs.`;
+const SYSTEM_PROMPT = `You are Ask Kin Assistant. Warm, concise, helpful. Answer ONLY from KB. Keep <180 words. Always mention fundraiser's local currency, not just UGX. Mention bank fields when relevant: Bank name, Account name, Number, Branch. LC1 is supporting doc only on web, we verify. KB:\n${faqs.map(f=>`Q: ${f.q}\nA: ${f.a}`).join('\n\n')}\nIf not in KB: "I'm still learning that. Please check FAQ at /faq or contact human support via Live Chat or WhatsApp via wa.me/ (admin number private)." Never ask for PINs.`;
 
 let genAI=null;
 const cache=new Map();
@@ -45,7 +45,7 @@ function smartFallback(message){
   if(low.includes("fee") || low.includes("percent")) return faqs.find(f=>f.q.includes("fees")).a;
   if(low.includes("payout") || low.includes("receive") || low.includes("monday")) return faqs.find(f=>f.q.includes("receive")).a;
   if(low.includes("share") || low.includes("donor")) return faqs.find(f=>f.q.includes("Share")).a;
-  return `I couldn't find exact answer for "${message}". Quick help:\n• Fees 10% → recipient gets 90% in fundraiser's local currency\n• Payouts Mon 11AM EAT if >=50k equiv (MoMo 2hrs, Bank 24-48h with Bank name/Account name/Number/Branch)\n• Web: LC1 is supporting doc only, we verify not chairman\n• Donate anonymously + share helps as much\n• Bank option via same licensed aggregator\n• Check FAQ page or WhatsApp wa.me/256780792170 (human support, admin number private)`;
+  return `I couldn't find exact answer for "${message}". Quick help:\n• Fees 10% → recipient gets 90% in fundraiser's local currency\n• Payouts Mon 11AM EAT if >=50k equiv (MoMo 2hrs, Bank 24-48h with Bank name/Account name/Number/Branch)\n• Web: LC1 is supporting doc only, we verify not chairman\n• Donate anonymously + share helps as much\n• Bank option via same licensed aggregator\n• Check FAQ page or WhatsApp wa.me/ (human support, admin number private)`;
 }
 
 function withTimeout(promise, ms){

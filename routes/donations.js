@@ -1,3 +1,5 @@
+
+
 const express = require('express');
 const axios = require('axios');
 const oracledb = require('oracledb');
@@ -24,8 +26,22 @@ router.post('/create', async (req, res) => {
       return res.status(400).json({ message: 'Missing fields' });
     }
     const totalCharged = amount;
-    const platform_fee = Math.round(totalCharged * 0.10);
-    const beneficiary_amount = totalCharged - platform_fee;
+    // FIX 1 — COVER-FEE: old code did fee = 10% of the ALREADY fee-included total.
+    // Example: donor gives 20,000 + covers fee -> pays 22,000. Old: fee = 2,200, beneficiary = 19,800 (200 short).
+    // Correct: when coverFee is on, total already includes fee, so fee = total - total/1.1, beneficiary = total/1.1.
+    // 22,000 -> fee 2,000, beneficiary 20,000. Exact.
+    // If frontend sends explicit beneficiaryAmount/platformFee, trust those.
+    let platform_fee, beneficiary_amount;
+    if (Number(b.beneficiaryAmount) > 0 && Number(b.platformFee) >= 0 && Number(b.beneficiaryAmount) + Number(b.platformFee) === totalCharged) {
+      beneficiary_amount = Number(b.beneficiaryAmount);
+      platform_fee = Number(b.platformFee);
+    } else if (b.coverFee) {
+      beneficiary_amount = Math.round(totalCharged / 1.1);
+      platform_fee = totalCharged - beneficiary_amount;
+    } else {
+      platform_fee = Math.round(totalCharged * 0.10);
+      beneficiary_amount = totalCharged - platform_fee;
+    }
     const donationId = 'ASK-' + Date.now() + '-' + Math.random().toString(36).slice(2,6).toUpperCase();
     const tok = await getPesapalToken();
     const token = tok.token;
@@ -96,11 +112,15 @@ router.get('/callback', async (req, res) => {
     const isSuccess = s.data.payment_status_description === 'Completed' || s.data.status_code === 1;
     if (isSuccess) {
       conn = await db.getConnection();
+      // FIX 2 — PENDING DOUBLE-COUNT: callback + IPN + GET can all fire for same donation. RAISED is recomputed from SUM (safe). PENDING was += ben every time (triple-count). Only credit PENDING if NOT already SUCCESS.
+      const _pre = await conn.execute('SELECT STATUS FROM DONATIONS WHERE PESAPAL_TRACKING_ID=:tid OR ORDER_TRACKING_ID=:tid2 OR ID=:id FETCH FIRST 1 ROW ONLY', { tid: OrderTrackingId, tid2: OrderTrackingId, id: OrderMerchantReference }, { outFormat: oracledb.OUT_FORMAT_OBJECT });
+      const _wasAlreadySuccess = _pre.rows[0] && (_pre.rows[0].STATUS === 'SUCCESS' || _pre.rows[0].STATUS === 'COMPLETED');
       await conn.execute('UPDATE DONATIONS SET STATUS=\'SUCCESS\', UPDATED_AT=SYSTIMESTAMP WHERE PESAPAL_TRACKING_ID=:tid OR ORDER_TRACKING_ID=:tid2 OR ID=:id', { tid: OrderTrackingId, tid2: OrderTrackingId, id: OrderMerchantReference }, { autoCommit: true });
       const r = await conn.execute('SELECT * FROM DONATIONS WHERE PESAPAL_TRACKING_ID=:tid OR ID=:id', { tid: OrderTrackingId, id: OrderMerchantReference }, { outFormat: oracledb.OUT_FORMAT_OBJECT });
-      if (r.rows[0]) {
+      if (r.rows[0] && !_wasAlreadySuccess) {
         const donation = r.rows[0];
         await conn.execute('UPDATE CAMPAIGNS SET RAISED=(SELECT NVL(SUM(NVL(BENEFICIARY_AMOUNT, AMOUNT*0.9)),0) FROM DONATIONS WHERE CAMPAIGN_ID=:c AND STATUS=\'SUCCESS\'), PENDING_BALANCE=NVL(PENDING_BALANCE,0)+:ben WHERE ID=:c2', { c: donation.CAMPAIGN_ID, c2: donation.CAMPAIGN_ID, ben: donation.BENEFICIARY_AMOUNT || 0 }, { autoCommit: true });
+        await conn.execute('UPDATE CAMPAIGNS SET DONOR_COUNT=(SELECT COUNT(*) FROM DONATIONS WHERE CAMPAIGN_ID=:c AND STATUS IN (\'SUCCESS\',\'COMPLETED\')) WHERE ID=:c2', { c: donation.CAMPAIGN_ID, c2: donation.CAMPAIGN_ID }, { autoCommit: true });
         if (donation.DONOR_EMAIL) { try { await sendDonationEmail(donation); } catch (ex) {} }
       }
     }
@@ -123,11 +143,15 @@ router.post('/ipn', async (req, res) => {
     const isSuccess = s.data.payment_status_description === 'Completed' || s.data.status_code === 1;
     if (isSuccess) {
       conn = await db.getConnection();
+      // FIX 2 — PENDING DOUBLE-COUNT: callback + IPN + GET can all fire for same donation. RAISED is recomputed from SUM (safe). PENDING was += ben every time (triple-count). Only credit PENDING if NOT already SUCCESS.
+      const _pre = await conn.execute('SELECT STATUS FROM DONATIONS WHERE PESAPAL_TRACKING_ID=:tid OR ORDER_TRACKING_ID=:tid2 OR ID=:id FETCH FIRST 1 ROW ONLY', { tid: OrderTrackingId, tid2: OrderTrackingId, id: OrderMerchantReference }, { outFormat: oracledb.OUT_FORMAT_OBJECT });
+      const _wasAlreadySuccess = _pre.rows[0] && (_pre.rows[0].STATUS === 'SUCCESS' || _pre.rows[0].STATUS === 'COMPLETED');
       await conn.execute('UPDATE DONATIONS SET STATUS=\'SUCCESS\', UPDATED_AT=SYSTIMESTAMP WHERE PESAPAL_TRACKING_ID=:tid OR ORDER_TRACKING_ID=:tid2 OR ID=:id', { tid: OrderTrackingId, tid2: OrderTrackingId, id: OrderMerchantReference }, { autoCommit: true });
       const r = await conn.execute('SELECT * FROM DONATIONS WHERE PESAPAL_TRACKING_ID=:tid OR ID=:id', { tid: OrderTrackingId, id: OrderMerchantReference }, { outFormat: oracledb.OUT_FORMAT_OBJECT });
-      if (r.rows[0]) {
+      if (r.rows[0] && !_wasAlreadySuccess) {
         const donation = r.rows[0];
         await conn.execute('UPDATE CAMPAIGNS SET RAISED=(SELECT NVL(SUM(NVL(BENEFICIARY_AMOUNT, AMOUNT*0.9)),0) FROM DONATIONS WHERE CAMPAIGN_ID=:c AND STATUS=\'SUCCESS\'), PENDING_BALANCE=NVL(PENDING_BALANCE,0)+:ben WHERE ID=:c2', { c: donation.CAMPAIGN_ID, c2: donation.CAMPAIGN_ID, ben: donation.BENEFICIARY_AMOUNT || 0 }, { autoCommit: true });
+        await conn.execute('UPDATE CAMPAIGNS SET DONOR_COUNT=(SELECT COUNT(*) FROM DONATIONS WHERE CAMPAIGN_ID=:c AND STATUS IN (\'SUCCESS\',\'COMPLETED\')) WHERE ID=:c2', { c: donation.CAMPAIGN_ID, c2: donation.CAMPAIGN_ID }, { autoCommit: true });
         if (donation.DONOR_EMAIL) { try { await sendDonationEmail(donation); } catch (ex) {} }
       }
     }
@@ -157,6 +181,7 @@ router.get('/:id', async (req, res) => {
           if (isSuccess) {
             await conn.execute('UPDATE DONATIONS SET STATUS=\'SUCCESS\', UPDATED_AT=SYSTIMESTAMP WHERE ID=:v', { v: donation.ID }, { autoCommit: true });
             await conn.execute('UPDATE CAMPAIGNS SET RAISED=(SELECT NVL(SUM(NVL(BENEFICIARY_AMOUNT, AMOUNT*0.9)),0) FROM DONATIONS WHERE CAMPAIGN_ID=:c AND STATUS=\'SUCCESS\'), PENDING_BALANCE=NVL(PENDING_BALANCE,0)+:ben WHERE ID=:c2', { c: donation.CAMPAIGN_ID, c2: donation.CAMPAIGN_ID, ben: donation.BENEFICIARY_AMOUNT || 0 }, { autoCommit: true });
+        await conn.execute('UPDATE CAMPAIGNS SET DONOR_COUNT=(SELECT COUNT(*) FROM DONATIONS WHERE CAMPAIGN_ID=:c AND STATUS IN (\'SUCCESS\',\'COMPLETED\')) WHERE ID=:c2', { c: donation.CAMPAIGN_ID, c2: donation.CAMPAIGN_ID }, { autoCommit: true });
             donation.STATUS = 'SUCCESS';
             if (donation.DONOR_EMAIL) { try { await sendDonationEmail(donation); } catch (ex) {} }
           }
@@ -203,4 +228,6 @@ router.get('/campaign/:campaignId', async (req, res) => {
 });
 
 module.exports = router;
+
+
 
